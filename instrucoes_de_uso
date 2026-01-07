@@ -1,0 +1,231 @@
+Conversa por voz com ChatGPT usando Whisper (OpenAI) em Python
+
+Visão geral do fluxo
+• 	Captura de áudio: grava o que você fala em um arquivo WAV.
+• 	Transcrição (Whisper): converte sua fala em texto.
+• 	Resposta (ChatGPT): gera a resposta com base no texto transcrito.
+• 	Síntese de voz (TTS): transforma a resposta em áudio (MP3/WAV).
+• 	Playback: toca a resposta no alto-falante.
+• 	Loop: repete até você encerrar.
+
+Requisitos
+• 	Conta na OpenAI e chave de API ativa.
+• 	VS Code e Python 3.9+ no Windows 10.
+• 	Microfone funcionando.
+
+Instalação
+Abra um terminal no VS Code e rode:
+
+python -m venv .venv
+.venv\Scripts\activate
+
+pip install --upgrade pip
+pip install openai sounddevice soundfile numpy simpleaudio python-dotenv
+
+Observações:
+• sounddevice	 + soundfile  gravam WAV com boa qualidade.
+• simpleaudio	 faz o playback sem muita dor de cabeça.
+• python-dotenv	 ajuda a ler a chave da API sem expor no código.
+
+Estrutura de pastas
+
+voz-chatgpt/
+├─ .env
+├─ main.py
+├─ config.py
+└─ audio/
+   ├─ input.wav
+   └─ reply.mp3
+
+• 	Em .env coloque sua chave:
+
+OPENAI_API_KEY=sk-xxxxxxxxxxxxxxxxxxxxxxxx
+
+Código de configuração
+Crie config.py :
+
+import os
+from dotenv import load_dotenv
+
+load_dotenv()
+
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+
+# Modelos (ajuste se necessário)
+ASR_MODEL = "whisper-1"             # Transcrição
+CHAT_MODEL = "gpt-4o-mini"          # Resposta de texto
+TTS_MODEL = "gpt-4o-mini-tts"       # Síntese de voz
+
+# Parâmetros de gravação
+SAMPLE_RATE = 16000                  # Compatível com ASR
+CHANNELS = 1
+DURATION_SEC = 6                     # tempo padrão de cada fala (ajuste livre)
+
+# Caminhos de arquivos
+INPUT_WAV_PATH = "audio/input.wav"
+REPLY_MP3_PATH = "audio/reply.mp3"
+
+Código principal
+Crie main.py :
+
+import os
+import queue
+import numpy as np
+import sounddevice as sd
+import soundfile as sf
+import simpleaudio as sa
+
+from openai import OpenAI
+from config import (
+    OPENAI_API_KEY,
+    ASR_MODEL,
+    CHAT_MODEL,
+    TTS_MODEL,
+    SAMPLE_RATE,
+    CHANNELS,
+    DURATION_SEC,
+    INPUT_WAV_PATH,
+    REPLY_MP3_PATH,
+)
+
+if not OPENAI_API_KEY:
+    raise RuntimeError("OPENAI_API_KEY não encontrado. Configure no .env.")
+
+client = OpenAI(api_key=OPENAI_API_KEY)
+
+def record_to_wav(seconds: float = DURATION_SEC, out_path: str = INPUT_WAV_PATH):
+    print(f"Gravando {seconds} s... fale agora.")
+    audio = sd.rec(int(seconds * SAMPLE_RATE), samplerate=SAMPLE_RATE, channels=CHANNELS, dtype="float32")
+    sd.wait()
+    # Normaliza e salva como WAV PCM 16-bit
+    audio_int16 = np.int16(audio * 32767)
+    sf.write(out_path, audio_int16, SAMPLE_RATE, subtype="PCM_16")
+    print(f"Áudio salvo em {out_path}")
+
+def transcribe_audio(path: str) -> str:
+    print("Transcrevendo com Whisper...")
+    with open(path, "rb") as f:
+        transcription = client.audio.transcriptions.create(
+            model=ASR_MODEL,
+            file=f,
+            # idiomas: deixe vazio para auto, ou defina "pt" para PT-BR
+            # language="pt",
+            response_format="text",
+            temperature=0.0,
+        )
+    text = transcription  # response_format="text" retorna uma string
+    print(f"Você disse: {text}")
+    return text
+
+def chat_response(user_text: str) -> str:
+    print("Gerando resposta do ChatGPT...")
+    completion = client.chat.completions.create(
+        model=CHAT_MODEL,
+        messages=[
+            {"role": "system", "content": "Você é um assistente de voz em português, claro e direto."},
+            {"role": "user", "content": user_text},
+        ],
+        temperature=0.7,
+    )
+    reply = completion.choices[0].message.content.strip()
+    print(f"ChatGPT: {reply}")
+    return reply
+
+def tts_to_mp3(text: str, out_path: str = REPLY_MP3_PATH, voice: str = "alloy"):
+    print("Convertendo resposta para áudio (TTS)...")
+    # Saídas de TTS variam; aqui salvamos diretamente um MP3
+    audio_resp = client.audio.speech.create(
+        model=TTS_MODEL,
+        voice=voice,            # vozes: "alloy", "verse", "aria"... depende da disponibilidade
+        input=text,
+        format="mp3",
+    )
+    # Grava o binário na saída
+    with open(out_path, "wb") as f:
+        f.write(audio_resp.read())
+    print(f"Áudio da resposta salvo em {out_path}")
+
+def play_audio(path: str):
+    print("Reproduzindo resposta...")
+    wave_obj = sa.WaveObject.from_wave_file(path) if path.lower().endswith(".wav") else None
+    if wave_obj:
+        play_obj = wave_obj.play()
+        play_obj.wait_done()
+    else:
+        # Para MP3, simpleaudio não lê direto; alternativa: usar pydub + ffmpeg ou reproduzir via mplayer.
+        # Para simplificar, convertemos MP3 para WAV on-the-fly:
+        from pydub import AudioSegment
+        tmp_wav = "audio/tmp_reply.wav"
+        audio = AudioSegment.from_file(path, format="mp3")
+        audio.export(tmp_wav, format="wav")
+        wave_obj = sa.WaveObject.from_wave_file(tmp_wav)
+        play_obj = wave_obj.play()
+        play_obj.wait_done()
+        os.remove(tmp_wav)
+
+def main():
+    # Garante pasta de áudio
+    os.makedirs("audio", exist_ok=True)
+
+    print("Assistente de voz com Whisper + ChatGPT")
+    print("Comandos: pressione Enter para gravar; digite 'sair' para encerrar.")
+
+    while True:
+        cmd = input("\nEnter para gravar, 'sair' para encerrar: ").strip().lower()
+        if cmd == "sair":
+            print("Encerrando. Até mais!")
+            break
+
+        # 1) Gravar sua fala
+        record_to_wav()
+
+        # 2) Transcrever
+        try:
+            user_text = transcribe_audio(INPUT_WAV_PATH)
+        except Exception as e:
+            print(f"Falha ao transcrever: {e}")
+            continue
+
+        if not user_text:
+            print("Nada detectado. Tente novamente.")
+            continue
+
+        # 3) Gerar resposta
+        try:
+            reply_text = chat_response(user_text)
+        except Exception as e:
+            print(f"Falha ao gerar resposta: {e}")
+            continue
+
+        # 4) Converter para voz e tocar
+        try:
+            tts_to_mp3(reply_text, REPLY_MP3_PATH)
+            # Tocar resposta (converter MP3 p/ WAV temporário se necessário)
+            play_audio(REPLY_MP3_PATH)
+        except Exception as e:
+            print(f"Falha ao sintetizar/tocar áudio: {e}")
+
+if __name__ == "__main__":
+    main()
+
+
+Observações importantes
+• 	Se o método audio.speech.create do TTS não estiver disponível no seu SDK, instale a versão mais recente ou troque por uma alternativa:
+• 	OpenAI TTS em streaming pode mudar de assinatura conforme atualizações do SDK.
+• 	Alternativa simples: usar pyttsx3  (offline, voz do Windows) para falar sem depender de TTS na nuvem:
+• 	pip install pyttsx3
+• 	Exemplo rápido:
+
+import pyttsx3
+engine = pyttsx3.init()
+engine.say(reply_text)
+engine.runAndWait()
+
+• 	Para melhor qualidade de captação, considere:
+• 	Detecção de voz (VAD): em vez de gravar por tempo fixo, detectar quando você começa/termina de falar (pacotes como webrtcvad).
+• 	Redução de ruído: usar noisereduce ou filtros básicos.
+• 	Se quiser usar um pouquinho de JavaScript (por exemplo, um painel web simples no VS Code) você pode expor um servidor local em Python (Flask ou FastAPI) e ter um frontend em HTML/JS que:
+• 	Captura microfone via MediaRecorder ,
+• 	Envia o blob para seu endpoint Python,
+• 	Recebe o áudio TTS e toca no navegador.
+• 	Mas para começar, o script acima em Python já entrega a conversa por voz ponta-a-ponta.
